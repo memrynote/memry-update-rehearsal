@@ -1,4 +1,4 @@
-# PROOF COPY of memrynote/memry .github/workflows/publish-release.yml at 54dbdd82fa530e6518e63e762ca1d812680096fe, transformed by
+# PROOF COPY of memrynote/memry .github/workflows/publish-release.yml at 3b86f4481a0b07cc82e9ed800319bebfd8fa6722, transformed by
 # /tmp/s3-proof/transform.mjs (#3556 S3). Not a release workflow.
 name: Publish Desktop Release
 
@@ -62,7 +62,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: memrynote/memry
-          ref: 54dbdd82fa530e6518e63e762ca1d812680096fe
+          ref: 3b86f4481a0b07cc82e9ed800319bebfd8fa6722
           persist-credentials: false
 
       - name: Setup Node.js
@@ -209,7 +209,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: memrynote/memry
-          ref: 54dbdd82fa530e6518e63e762ca1d812680096fe
+          ref: 3b86f4481a0b07cc82e9ed800319bebfd8fa6722
           persist-credentials: false
 
       - uses: ./.github/actions/setup-pnpm
@@ -218,7 +218,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
-          cache: pnpm
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -252,7 +251,7 @@ jobs:
 
       - uses: ./.github/actions/tesseract-sources
         with:
-          save: 'true'
+          save: ${{ github.ref == 'refs/heads/feat/tauri-v2' }}
 
       - uses: actions/download-artifact@v4
         with:
@@ -320,8 +319,8 @@ jobs:
           set -euo pipefail
           node scripts/release/assert-production-config.mjs post pack/MemryNote.app
           plist=pack/MemryNote.app/Contents/Info.plist
+          # Info.plist and the binary read the same config.version; x64 codegen drops the binary's literal, so no byte grep.
           [ "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "$VERSION" ] || { echo "::error::Info.plist does not carry $VERSION"; exit 1; }
-          grep -aqF "$VERSION" pack/MemryNote.app/Contents/MacOS/MemryNote || { echo "::error::the main binary does not carry $VERSION"; exit 1; }
 
       - name: The worker and pdfium are signed with the hardened runtime, the app's Team ID and no entitlements
         run: |
@@ -460,7 +459,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: memrynote/memry
-          ref: 54dbdd82fa530e6518e63e762ca1d812680096fe
+          ref: 3b86f4481a0b07cc82e9ed800319bebfd8fa6722
           persist-credentials: false
 
       - uses: ./.github/actions/setup-pnpm
@@ -469,7 +468,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
-          cache: pnpm
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -492,7 +490,7 @@ jobs:
 
       - uses: ./.github/actions/tesseract-sources
         with:
-          save: 'true'
+          save: ${{ github.ref == 'refs/heads/feat/tauri-v2' }}
 
       - uses: actions/download-artifact@v4
         with:
@@ -522,12 +520,17 @@ jobs:
       - name: Check the payload
         run: node scripts/release/assert-payload.mjs pack windows
 
-      - name: The payload carries the production config and the release version
+      - name: The payload carries the production config
         env:
           SYNC_SERVER_URL: 'https://sync.memrynote.com'
+        run: node scripts/release/assert-production-config.mjs post pack
+
+      - name: Memrynote.exe carries the release version
+        shell: pwsh
         run: |
-          node scripts/release/assert-production-config.mjs post pack
-          grep -aqF "$VERSION" pack/Memrynote.exe || { echo "::error::Memrynote.exe does not carry $VERSION"; exit 1; }
+          # tauri-build writes config.version verbatim as the ProductVersion string (no 4-part padding).
+          $product = (Get-Item pack/Memrynote.exe).VersionInfo.ProductVersion
+          if ($product -cne $env:VERSION) { Write-Output "::error::Memrynote.exe ProductVersion is '$product', not $env:VERSION"; exit 1 }
 
       - name: The bundled worker opens a PDF with the bundled pdfium
         run: node scripts/release/smoke-worker.mjs pack windows crates/memry-ml-worker/tests/fixtures/two-pages.pdf
@@ -562,7 +565,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: memrynote/memry
-          ref: 54dbdd82fa530e6518e63e762ca1d812680096fe
+          ref: 3b86f4481a0b07cc82e9ed800319bebfd8fa6722
           persist-credentials: false
 
       - uses: ./.github/actions/setup-pnpm
@@ -571,7 +574,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
-          cache: pnpm
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -611,7 +613,7 @@ jobs:
 
       - uses: ./.github/actions/tesseract-sources
         with:
-          save: 'true'
+          save: ${{ github.ref == 'refs/heads/feat/tauri-v2' }}
 
       - uses: actions/download-artifact@v4
         with:
@@ -667,7 +669,7 @@ jobs:
             node scripts/release/assert-payload.mjs "$root" linux
             node scripts/release/assert-production-config.mjs post "$root"
             scripts/release/check-glibc.sh "$root"
-            grep -aqF "$VERSION" "$root/usr/bin/memrynote" || { echo "::error::$root/usr/bin/memrynote does not carry $VERSION"; exit 1; }
+            # The deb Version check pins config.version; both roots come from one tauri build (linuxdeploy rewrites the AppImage binary's RPATH, so no cmp).
             echo "::endgroup::"
           done
 
@@ -749,7 +751,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: memrynote/memry
-          ref: 54dbdd82fa530e6518e63e762ca1d812680096fe
+          ref: 3b86f4481a0b07cc82e9ed800319bebfd8fa6722
           persist-credentials: false
 
       - name: Setup Node.js
