@@ -1,4 +1,4 @@
-# PROOF COPY of memrynote/memry .github/workflows/publish-release.yml at 8fcc6471c646ba60c2988c6d7f9bfac7d66ad8fd, transformed by
+# PROOF COPY of memrynote/memry .github/workflows/publish-release.yml at 2db39a2176674e6d2a19215e810b159ddfc68c29, transformed by
 # /tmp/s3-proof/transform.mjs (#3556 S3). Not a release workflow.
 name: Publish Desktop Release
 
@@ -62,7 +62,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: memrynote/memry
-          ref: 8fcc6471c646ba60c2988c6d7f9bfac7d66ad8fd
+          ref: 2db39a2176674e6d2a19215e810b159ddfc68c29
           persist-credentials: false
 
       - name: Setup Node.js
@@ -209,7 +209,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: memrynote/memry
-          ref: 8fcc6471c646ba60c2988c6d7f9bfac7d66ad8fd
+          ref: 2db39a2176674e6d2a19215e810b159ddfc68c29
           persist-credentials: false
 
       - uses: ./.github/actions/setup-pnpm
@@ -462,7 +462,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: memrynote/memry
-          ref: 8fcc6471c646ba60c2988c6d7f9bfac7d66ad8fd
+          ref: 2db39a2176674e6d2a19215e810b159ddfc68c29
           persist-credentials: false
 
       - uses: ./.github/actions/setup-pnpm
@@ -573,7 +573,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: memrynote/memry
-          ref: 8fcc6471c646ba60c2988c6d7f9bfac7d66ad8fd
+          ref: 2db39a2176674e6d2a19215e810b159ddfc68c29
           persist-credentials: false
 
       - uses: ./.github/actions/setup-pnpm
@@ -759,7 +759,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: memrynote/memry
-          ref: 8fcc6471c646ba60c2988c6d7f9bfac7d66ad8fd
+          ref: 2db39a2176674e6d2a19215e810b159ddfc68c29
           persist-credentials: false
 
       - name: Setup Node.js
