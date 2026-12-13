@@ -1,0 +1,6 @@
+<version>2099.101.34</version>
+codesign-ok
+Identifier=com.memrynote.memry
+TeamIdentifier=TV343Q4W8A
+/Users/admin/Documents/Memry
+/Users/admin/Library/Application Support/com.memrynote.memry

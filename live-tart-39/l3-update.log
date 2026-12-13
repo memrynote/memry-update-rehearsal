@@ -1,0 +1,23 @@
+2026-12-13 17:40:12.423 [info] [Updater] velopack: current=2099.101.33 channel=linux feed=https://github.com/memrynote/memry-update-rehearsal
+2026-12-13 17:41:06.504 [info] [Updater] velopack: current=2099.101.33 channel=linux feed=https://github.com/memrynote/memry-update-rehearsal
+2026-12-13 17:41:20.335 [info] [Updater] checking for updates
+2026-12-13 17:41:27.508 [info] [Updater] velopack: available version=2099.101.34 deltas=0 downgrade=false
+2026-12-13 17:41:27.515 [info] [Updater] update 2099.101.34 available
+2026-12-13 17:43:40.287 [info] [Updater] starting update download
+2026-12-13 17:43:53.029 [info] [Updater] velopack: downloaded 2099.101.34
+2026-12-13 17:43:53.033 [info] [Updater] update 2099.101.34 downloaded
+2026-12-13 17:44:11.535 [info] [Updater] quitting to install update Some("v2099-01-01.34")
+2026-12-13 17:44:12.031 [info] [Updater] velopack: applying 2099.101.34 silent=true restart=true
+2026-12-13 17:44:15.148 [info] [Updater] velopack: current=2099.101.34 channel=linux feed=https://github.com/memrynote/memry-update-rehearsal
+2026-12-13 17:44:34.711 [info] [UpdateInstallMarker] the update from 2099.101.33 applied (installer velopack)
+2026-12-13 17:44:34.714 [info] [Updater] checking for updates
+2026-12-13 17:44:40.370 [info] [Updater] velopack: up-to-date
+2026-12-13 17:44:40.371 [info] [Updater] no update available
+2026-12-13 17:45:17.741 [info] [Updater] checking for updates
+2026-12-13 17:45:21.673 [info] [Updater] velopack: up-to-date
+2026-12-13 17:45:21.674 [info] [Updater] no update available
+total 176764
+-rw-rw-r--  1 admin admin         0 Dec 13 17:39 ‡®@xb@8
+drwxrwxr-x  2 admin admin      4096 Dec 13 17:44 .
+drwxr-x--- 17 admin admin      4096 Dec 13 17:39 ..
+b9bb1d0b0f673335716f15b2

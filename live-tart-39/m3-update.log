@@ -1,0 +1,22 @@
+2026-12-13 17:28:11.007 [info] [Updater] velopack: current=2099.101.33 channel=osx-arm64 feed=https://github.com/memrynote/memry-update-rehearsal
+2026-12-13 17:30:30.802 [info] [Updater] velopack: current=2099.101.33 channel=osx-arm64 feed=https://github.com/memrynote/memry-update-rehearsal
+2026-12-13 17:30:49.717 [info] [Updater] checking for updates
+2026-12-13 17:30:53.126 [info] [Updater] velopack: available version=2099.101.34 deltas=0 downgrade=false
+2026-12-13 17:30:53.127 [info] [Updater] update 2099.101.34 available
+2026-12-13 17:34:24.489 [info] [Updater] velopack: current=2099.101.33 channel=osx-arm64 feed=https://github.com/memrynote/memry-update-rehearsal
+2026-12-13 17:34:41.989 [info] [Updater] checking for updates
+2026-12-13 17:34:47.498 [info] [Updater] velopack: available version=2099.101.34 deltas=0 downgrade=false
+2026-12-13 17:34:47.499 [info] [Updater] update 2099.101.34 available
+2026-12-13 17:36:24.117 [info] [Updater] starting update download
+2026-12-13 17:36:27.765 [info] [Updater] velopack: downloaded 2099.101.34
+2026-12-13 17:36:27.765 [info] [Updater] update 2099.101.34 downloaded
+2026-12-13 17:36:46.171 [info] [Updater] quitting to install update Some("v2099-01-01.34")
+2026-12-13 17:36:46.285 [info] [Updater] velopack: applying 2099.101.34 silent=true restart=true
+2026-12-13 17:36:47.439 [info] [Updater] velopack: current=2099.101.34 channel=osx-arm64 feed=https://github.com/memrynote/memry-update-rehearsal
+2026-12-13 17:36:58.245 [info] [UpdateInstallMarker] the update from 2099.101.33 applied (installer velopack)
+2026-12-13 17:36:58.246 [info] [Updater] checking for updates
+2026-12-13 17:37:01.441 [info] [Updater] velopack: up-to-date
+2026-12-13 17:37:01.441 [info] [Updater] no update available
+2026-12-13 17:38:17.851 [info] [Updater] checking for updates
+2026-12-13 17:38:21.576 [info] [Updater] velopack: up-to-date
+2026-12-13 17:38:21.576 [info] [Updater] no update available
