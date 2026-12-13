@@ -1,4 +1,4 @@
-# PROOF COPY of memrynote/memry .github/workflows/publish-release.yml at 2db39a2176674e6d2a19215e810b159ddfc68c29, transformed by
+# PROOF COPY of memrynote/memry .github/workflows/publish-release.yml at 9e99b37edf06145e933907f8ffd5fbf2a11c3c6c, transformed by
 # /tmp/s3-proof/transform.mjs (#3556 S3). Not a release workflow.
 name: Publish Desktop Release
 
@@ -62,7 +62,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: memrynote/memry
-          ref: 2db39a2176674e6d2a19215e810b159ddfc68c29
+          ref: 9e99b37edf06145e933907f8ffd5fbf2a11c3c6c
           persist-credentials: false
 
       - name: Setup Node.js
@@ -144,6 +144,15 @@ jobs:
           SYNC_SERVER_URL: 'https://sync.memrynote.com'
         run: node scripts/release/assert-production-config.mjs pre
 
+      # Fails before any build: Electron releases ship from main, and a Tauri build whose import
+      # lacks a migration main shipped refuses every current Electron profile at first launch
+      # with `electron-schema` (#7484).
+      - name: The Electron import reads every migration on main
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main
+          node scripts/check-electron-import-migrations.mjs origin/main
+
       # The inputs every build job reads: the version overlay for `tauri build --config`, the
       # humanized notes of the draft for `vpk --releaseNotes`, and each pack target's `--delta`
       # against the previous published release.
@@ -209,7 +218,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: memrynote/memry
-          ref: 2db39a2176674e6d2a19215e810b159ddfc68c29
+          ref: 9e99b37edf06145e933907f8ffd5fbf2a11c3c6c
           persist-credentials: false
 
       - uses: ./.github/actions/setup-pnpm
@@ -306,9 +315,6 @@ jobs:
         run: |
           set -euo pipefail
           app="$(ls -d crates/target/${{ matrix.triple }}/release/bundle/macos/*.app)"
-          # Tauri bundles every [[bin]] of the package; export-bindings is a dev tool (assert-payload
-          # fails on any executable the manifest does not list).
-          rm -f "$app/Contents/MacOS/export-bindings"
           scripts/release/sign-macos-bundle.sh "$app" "$IDENTITY" apps/desktop-tauri/src-tauri/entitlements.mac.plist "$KEYCHAIN"
           mkdir -p pack && rm -rf pack/MemryNote.app && cp -R "$app" pack/MemryNote.app
 
@@ -325,7 +331,7 @@ jobs:
           # Info.plist and the binary read the same config.version; x64 codegen drops the binary's literal, so no byte grep.
           [ "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "$VERSION" ] || { echo "::error::Info.plist does not carry $VERSION"; exit 1; }
 
-      - name: The worker and pdfium are signed with the hardened runtime, the app's Team ID and no entitlements
+      - name: The worker, the CLI and pdfium are signed with the hardened runtime, the app's Team ID and no entitlements
         run: |
           set -euo pipefail
           contents=pack/MemryNote.app/Contents
@@ -333,13 +339,16 @@ jobs:
           [[ "$team" =~ ^[A-Z0-9]{10}$ ]] || { echo "::error::the main binary has no Team ID"; exit 1; }
           # The control: the main binary keeps the app's entitlements, so the check below can see keys.
           codesign -d --entitlements - --xml "$contents/MacOS/MemryNote" | grep -q '<key>' || { echo "::error::the main binary has no entitlements"; exit 1; }
-          for file in "$contents/MacOS/memry-ml-worker" "$contents/Resources/pdfium/libpdfium.dylib"; do
+          for file in "$contents/MacOS/memry-ml-worker" "$contents/MacOS/memrynote-cli" "$contents/Resources/pdfium/libpdfium.dylib"; do
             codesign -dv --verbose=2 "$file" 2>&1 | tee "$RUNNER_TEMP/codesign.txt"
             grep -qxF "TeamIdentifier=$team" "$RUNNER_TEMP/codesign.txt" || { echo "::error::$file is not signed by the app's team"; exit 1; }
             grep -qE '^CodeDirectory .*flags=.*runtime' "$RUNNER_TEMP/codesign.txt" || { echo "::error::$file lacks the hardened runtime"; exit 1; }
             entitlements="$(codesign -d --entitlements - --xml "$file")"
             if [[ "$entitlements" == *'<key>'* ]]; then echo "::error::$file has entitlements: $entitlements"; exit 1; fi
           done
+
+      - name: The EventKit helper is signed with the hardened runtime, the app's Team ID and the calendars entitlement only
+        run: node scripts/release/assert-eventkit-signature.mjs pack/MemryNote.app
 
       - name: The bundled worker opens a PDF with the bundled pdfium
         run: node scripts/release/smoke-worker.mjs pack/MemryNote.app macos crates/memry-ml-worker/tests/fixtures/two-pages.pdf
@@ -390,8 +399,11 @@ jobs:
           ditto -x -k out/MemryNote-${{ matrix.target }}-Portable.zip inspect
           app=inspect/MemryNote.app
           codesign -d --entitlements - "$app"
-          worker_entitlements="$(codesign -d --entitlements - --xml "$app/Contents/MacOS/memry-ml-worker")"
-          if [[ "$worker_entitlements" == *'<key>'* ]]; then echo "::error::the packed worker has entitlements"; exit 1; fi
+          for sidecar in memry-ml-worker memrynote-cli; do
+            entitlements="$(codesign -d --entitlements - --xml "$app/Contents/MacOS/$sidecar")"
+            if [[ "$entitlements" == *'<key>'* ]]; then echo "::error::the packed $sidecar has entitlements"; exit 1; fi
+          done
+          node scripts/release/assert-eventkit-signature.mjs "$app"
           plutil -p "$app/Contents/Info.plist"
           [ "$(lipo -archs "$app/Contents/MacOS/MemryNote")" = "${{ matrix.lipo }}" ] || { echo "::error::the main binary is not ${{ matrix.lipo }}"; exit 1; }
           spctl -a -vv "$app" 2>&1 | tee "$RUNNER_TEMP/spctl.txt"
@@ -462,7 +474,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: memrynote/memry
-          ref: 2db39a2176674e6d2a19215e810b159ddfc68c29
+          ref: 9e99b37edf06145e933907f8ffd5fbf2a11c3c6c
           persist-credentials: false
 
       - uses: ./.github/actions/setup-pnpm
@@ -523,7 +535,11 @@ jobs:
         run: node scripts/release/stage-payload.mjs win ${{ matrix.triple }} pack
 
       - name: Check the exe needs no VC++ redistributable
-        run: node scripts/release/pe-imports.mjs pack/Memrynote.exe
+        run: |
+          node scripts/release/pe-imports.mjs pack/Memrynote.exe
+          node scripts/release/pe-imports.mjs pack/memry-ml-worker.exe
+          node scripts/release/pe-imports.mjs pack/memrynote-cli.exe
+          node scripts/release/pe-imports.mjs pack/pdfium/pdfium.dll
 
       - name: Check the payload
         run: node scripts/release/assert-payload.mjs pack windows
@@ -573,7 +589,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: memrynote/memry
-          ref: 2db39a2176674e6d2a19215e810b159ddfc68c29
+          ref: 9e99b37edf06145e933907f8ffd5fbf2a11c3c6c
           persist-credentials: false
 
       - uses: ./.github/actions/setup-pnpm
@@ -650,8 +666,6 @@ jobs:
           rm -rf squashfs-root MemryNote.AppDir
           "$appimage" --appimage-extract >/dev/null
           mv squashfs-root MemryNote.AppDir
-          # Tauri bundles every [[bin]] of the package; export-bindings is a dev tool.
-          rm -f MemryNote.AppDir/usr/bin/export-bindings
           find MemryNote.AppDir -name '*.desktop' -exec grep -H '^Categories=' {} +
 
       - name: Repack the deb as Electron's package
@@ -759,7 +773,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: memrynote/memry
-          ref: 2db39a2176674e6d2a19215e810b159ddfc68c29
+          ref: 9e99b37edf06145e933907f8ffd5fbf2a11c3c6c
           persist-credentials: false
 
       - name: Setup Node.js
@@ -871,6 +885,13 @@ jobs:
           path: ${{ steps.metadata.outputs.metadata_dir }}
           if-no-files-found: error
           retention-days: 7
+
+      # Step 41 (#3558): macOS and Windows installers at most 100 MiB, Linux at most 180 MiB
+      # (Kaan, 10 Dec). After the uploads, so an oversized installer stays downloadable for
+      # inspection; the run still fails and `pnpm release` stops on it. The Windows Setups are
+      # packed on the Mac, so `pnpm release` checks the release set.
+      - name: Check installer sizes
+        run: node scripts/perf/check-installer-size.mjs "$RUNNER_TEMP/release-assets" --version "$APP_VERSION" --set ci
 
       - name: Report staged build
         env:
