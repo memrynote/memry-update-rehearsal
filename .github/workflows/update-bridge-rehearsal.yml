@@ -82,7 +82,9 @@ jobs:
     if: inputs.tauri_base == ''
     name: Windows payload (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # Cold-cache builds (#7384, run 48404969570): sidecars 26-34 min, the app 38 min on x64 and over
+    # 53 on arm64. The build steps time out first, so a slow build fails and its cache still saves.
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -98,22 +100,55 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
-          cache: pnpm
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: '1.98.1'
           targets: ${{ matrix.triple }}
+      # BoringSSL (btls-sys, under the Inbox web fetch) assembles its x86 code with NASM; ARM64 builds it
+      # without assembly (the btls-sys patch in crates/Cargo.toml).
+      - if: runner.arch == 'X64'
+        uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1.5.2
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: crates
           key: ${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/feat/tauri-v2' }}
+          cache-on-failure: true
       - run: pnpm install --frozen-lockfile --ignore-scripts
+      # The release bundle (#3556 S1): the memry-ml-worker sidecar links ONNX Runtime and Tesseract
+      # statically. The ONNX Runtime archives are releases of memrynote/memry, not of the repo the
+      # rehearsal runs in.
+      - uses: ./.github/actions/ort-static
+        with:
+          token: ${{ github.token }}
+          repository: memrynote/memry
+      - uses: ./.github/actions/tesseract-sources
+        with:
+          save: ${{ github.ref == 'refs/heads/feat/tauri-v2' }}
+      - name: Build the sidecars and fetch pdfium
+        timeout-minutes: 50
+        run: node apps/desktop-tauri/scripts/build-sidecars.mjs --target ${{ matrix.triple }}
       - name: Build
-        run: pnpm --filter @memry/desktop-tauri exec tauri build --no-bundle --target ${{ matrix.triple }}
+        timeout-minutes: 75
+        env:
+          # OneNote is listed only in a build with a client id (`commands/import_sources.rs`), as
+          # publish-release.yml builds it. A repo without the secret builds without OneNote.
+          ONENOTE_CLIENT_ID: ${{ secrets.ONENOTE_CLIENT_ID }}
+        run: |
+          node scripts/release/version-config.mjs $env:VERSION "$env:RUNNER_TEMP/version.conf.json"
+          pnpm --filter @memry/desktop-tauri exec tauri build --no-bundle --target ${{ matrix.triple }} --config src-tauri/tauri.release.conf.json --config "$env:RUNNER_TEMP/version.conf.json"
       - name: Stage pack dir
         run: node scripts/release/stage-payload.mjs win ${{ matrix.triple }} pack
       - name: Check the exe needs no VC++ redistributable
-        run: node scripts/release/pe-imports.mjs pack/Memrynote.exe
+        run: |
+          node scripts/release/pe-imports.mjs pack/Memrynote.exe
+          node scripts/release/pe-imports.mjs pack/memry-ml-worker.exe
+          node scripts/release/pe-imports.mjs pack/memrynote-cli.exe
+          node scripts/release/pe-imports.mjs pack/pdfium/pdfium.dll
+      - name: Check the payload
+        run: node scripts/release/assert-payload.mjs pack windows
+      - name: The bundled worker opens a PDF with the bundled pdfium
+        run: node scripts/release/smoke-worker.mjs pack windows crates/memry-ml-worker/tests/fixtures/two-pages.pdf
       - name: Zip pack dir
         shell: pwsh
         run: Compress-Archive -Path pack/* -DestinationPath "MemryNote-$env:VERSION-${{ matrix.target }}-payload.zip"
@@ -128,7 +163,10 @@ jobs:
     if: inputs.tauri_base == ''
     name: macOS pack (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    # Cold-cache builds (#7384, run 48404969570): sidecars 37 min on arm64 and 64 on x64, the bundle
+    # over 78 and 48 min until cancelled. The build steps time out first, so a slow build fails and
+    # its cache still saves, and the job leaves room for signing, notarization and the pack.
+    timeout-minutes: 220
     strategy:
       fail-fast: false
       matrix:
@@ -144,7 +182,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
-          cache: pnpm
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: '1.98.1'
@@ -153,6 +190,8 @@ jobs:
         with:
           workspaces: crates
           key: ${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/feat/tauri-v2' }}
+          cache-on-failure: true
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - uses: actions/setup-dotnet@v4
         with:
@@ -162,8 +201,25 @@ jobs:
           dotnet tool update -g vpk --version "$VPK_VERSION"
           echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
           "$HOME/.dotnet/tools/vpk" -h | head -3 | grep -F "Velopack CLI $VPK_VERSION"
+      - uses: ./.github/actions/ort-static
+        with:
+          token: ${{ github.token }}
+          repository: memrynote/memry
+      - uses: ./.github/actions/tesseract-sources
+        with:
+          save: ${{ github.ref == 'refs/heads/feat/tauri-v2' }}
+      - name: Build the sidecars and fetch pdfium
+        timeout-minutes: 80
+        run: node apps/desktop-tauri/scripts/build-sidecars.mjs --target ${{ matrix.triple }}
       - name: Build bundle (unsigned)
-        run: pnpm --filter @memry/desktop-tauri exec tauri build --target ${{ matrix.triple }} --bundles app
+        timeout-minutes: 100
+        env:
+          # OneNote is listed only in a build with a client id (`commands/import_sources.rs`), as
+          # publish-release.yml builds it. A repo without the secret builds without OneNote.
+          ONENOTE_CLIENT_ID: ${{ secrets.ONENOTE_CLIENT_ID }}
+        run: |
+          node scripts/release/version-config.mjs "$VERSION" "$RUNNER_TEMP/version.conf.json"
+          pnpm --filter @memry/desktop-tauri exec tauri build --target ${{ matrix.triple }} --bundles app --config src-tauri/tauri.release.conf.json --config src-tauri/tauri.release.macos.conf.json --config "$RUNNER_TEMP/version.conf.json"
       - name: Import signing identity
         env:
           MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
@@ -190,10 +246,29 @@ jobs:
       - name: Sign nested code and the bundle
         run: |
           app="$(ls -d crates/target/${{ matrix.triple }}/release/bundle/macos/*.app)"
-          # Tauri bundles every [[bin]] of the package; export-bindings is a dev tool.
-          rm -f "$app/Contents/MacOS/export-bindings"
           scripts/release/sign-macos-bundle.sh "$app" "$IDENTITY" apps/desktop-tauri/src-tauri/entitlements.mac.plist "$KEYCHAIN"
           mkdir -p pack && rm -rf pack/MemryNote.app && cp -R "$app" pack/MemryNote.app
+      - name: Check the payload
+        run: node scripts/release/assert-payload.mjs pack/MemryNote.app macos
+      - name: The worker, the CLI and pdfium are signed with the hardened runtime, the app's Team ID and no entitlements
+        run: |
+          set -euo pipefail
+          contents=pack/MemryNote.app/Contents
+          team="$(codesign -dv "$contents/MacOS/MemryNote" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+          [[ "$team" =~ ^[A-Z0-9]{10}$ ]] || { echo "::error::the main binary has no Team ID"; exit 1; }
+          # The control: the main binary keeps the app's entitlements, so the check below can see keys.
+          codesign -d --entitlements - --xml "$contents/MacOS/MemryNote" | grep -q '<key>' || { echo "::error::the main binary has no entitlements"; exit 1; }
+          for file in "$contents/MacOS/memry-ml-worker" "$contents/MacOS/memrynote-cli" "$contents/Resources/pdfium/libpdfium.dylib"; do
+            codesign -dv --verbose=2 "$file" 2>&1 | tee "$RUNNER_TEMP/codesign.txt"
+            grep -qxF "TeamIdentifier=$team" "$RUNNER_TEMP/codesign.txt" || { echo "::error::$file is not signed by the app's team"; exit 1; }
+            grep -qE '^CodeDirectory .*flags=.*runtime' "$RUNNER_TEMP/codesign.txt" || { echo "::error::$file lacks the hardened runtime"; exit 1; }
+            entitlements="$(codesign -d --entitlements - --xml "$file")"
+            if [[ "$entitlements" == *'<key>'* ]]; then echo "::error::$file has entitlements: $entitlements"; exit 1; fi
+          done
+      - name: The EventKit helper is signed with the hardened runtime, the app's Team ID and the calendars entitlement only
+        run: node scripts/release/assert-eventkit-signature.mjs pack/MemryNote.app
+      - name: The bundled worker opens a PDF with the bundled pdfium
+        run: node scripts/release/smoke-worker.mjs pack/MemryNote.app macos crates/memry-ml-worker/tests/fixtures/two-pages.pdf
       - name: Fetch previous full packages
         if: inputs.previous_tag != ''
         env:
@@ -212,6 +287,7 @@ jobs:
           for attempt in 1 2 3; do
             if node scripts/release/vpk-pack.mjs ${{ matrix.target }} --version "$VERSION" \
               --pack-dir pack/MemryNote.app --output-dir out --delta "$delta" \
+              --release-notes scripts/rehearsal/release-notes.md \
               --identity "$IDENTITY" --entitlements "$RUNNER_TEMP/MemryNote.entitlements" \
               --notary-profile memry-notary --keychain "$KEYCHAIN"; then
               exit 0
@@ -224,6 +300,11 @@ jobs:
         run: |
           unzip -q -o out/MemryNote-${{ matrix.target }}-Portable.zip -d inspect
           codesign -d --entitlements - inspect/MemryNote.app
+          for sidecar in memry-ml-worker memrynote-cli; do
+            entitlements="$(codesign -d --entitlements - --xml "inspect/MemryNote.app/Contents/MacOS/$sidecar")"
+            if [[ "$entitlements" == *'<key>'* ]]; then echo "::error::the packed $sidecar has entitlements"; exit 1; fi
+          done
+          node scripts/release/assert-eventkit-signature.mjs inspect/MemryNote.app
           plutil -p inspect/MemryNote.app/Contents/Info.plist
           lipo -archs inspect/MemryNote.app/Contents/MacOS/MemryNote
           spctl -a -vv inspect/MemryNote.app
@@ -238,7 +319,9 @@ jobs:
     if: inputs.tauri_base == ''
     name: Linux pack
     runs-on: ubuntu-22.04
-    timeout-minutes: 60
+    # Cold-cache builds (#7384, run 48404969570): sidecars 24 min, the AppImage 39. The build steps
+    # time out first, so a slow build fails and its cache still saves.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v6
         with:
@@ -248,7 +331,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
-          cache: pnpm
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: '1.98.1'
@@ -256,6 +338,8 @@ jobs:
         with:
           workspaces: crates
           key: ubuntu-22.04
+          save-if: ${{ github.ref == 'refs/heads/feat/tauri-v2' }}
+          cache-on-failure: true
       - name: Install system libraries
         run: |
           sudo apt-get update
@@ -269,17 +353,36 @@ jobs:
           dotnet tool update -g vpk --version "$VPK_VERSION"
           echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
           "$HOME/.dotnet/tools/vpk" -h | head -3 | grep -F "Velopack CLI $VPK_VERSION"
+      - uses: ./.github/actions/ort-static
+        with:
+          token: ${{ github.token }}
+          repository: memrynote/memry
+      - uses: ./.github/actions/tesseract-sources
+        with:
+          save: ${{ github.ref == 'refs/heads/feat/tauri-v2' }}
+      - name: Build the sidecars and fetch pdfium
+        timeout-minutes: 40
+        run: node apps/desktop-tauri/scripts/build-sidecars.mjs --target x86_64-unknown-linux-gnu
       - name: Build AppImage
-        run: pnpm --filter @memry/desktop-tauri exec tauri build --bundles appimage
+        timeout-minutes: 60
+        env:
+          # OneNote is listed only in a build with a client id (`commands/import_sources.rs`), as
+          # publish-release.yml builds it. A repo without the secret builds without OneNote.
+          ONENOTE_CLIENT_ID: ${{ secrets.ONENOTE_CLIENT_ID }}
+        run: |
+          node scripts/release/version-config.mjs "$VERSION" "$RUNNER_TEMP/version.conf.json"
+          pnpm --filter @memry/desktop-tauri exec tauri build --bundles appimage --config src-tauri/tauri.release.conf.json --config "$RUNNER_TEMP/version.conf.json"
       - name: Extract AppDir
         run: |
           appimage="$(ls crates/target/release/bundle/appimage/*.AppImage)"
           chmod +x "$appimage"
           "$appimage" --appimage-extract
           rm -rf MemryNote.AppDir && mv squashfs-root MemryNote.AppDir
-          # Tauri bundles every [[bin]] of the package; export-bindings is a dev tool.
-          rm -f MemryNote.AppDir/usr/bin/export-bindings
           find MemryNote.AppDir -name '*.desktop' -exec grep -H '^Categories=' {} +
+      - name: Check the payload
+        run: node scripts/release/assert-payload.mjs MemryNote.AppDir linux
+      - name: The bundled worker opens a PDF with the bundled pdfium
+        run: node scripts/release/smoke-worker.mjs MemryNote.AppDir linux crates/memry-ml-worker/tests/fixtures/two-pages.pdf
       - name: Fetch previous full packages
         if: inputs.previous_tag != ''
         env:
@@ -290,12 +393,22 @@ jobs:
           mkdir -p out
           delta=BestSpeed; [ -z "$PREVIOUS_TAG" ] && delta=None
           node scripts/release/vpk-pack.mjs linux-x64 --version "$VERSION" \
-            --pack-dir MemryNote.AppDir --output-dir out --delta "$delta"
+            --pack-dir MemryNote.AppDir --output-dir out --delta "$delta" \
+            --release-notes scripts/rehearsal/release-notes.md
       - uses: actions/upload-artifact@v4
         with:
           name: rehearsal-linux-x64
           path: out/
           if-no-files-found: error
+      # The Linux installer budget (scripts/perf/check-installer-size.mjs, 180 MiB), here where the
+      # AppImage is built: publish-release.yml checks it only after a real build. After the upload,
+      # so an oversized AppImage stays downloadable for inspection; the job still fails.
+      - name: Check the installer size
+        run: |
+          mkdir -p sized
+          ln -f out/MemryNote.AppImage "sized/MemryNote-$VERSION-x86_64.AppImage"
+          ln -f "out/MemryNote-$VERSION-linux-full.nupkg" sized/
+          node scripts/perf/check-installer-size.mjs sized --version "$VERSION" --set linux
 
   build-electron-rehearsal:
     needs: validate
