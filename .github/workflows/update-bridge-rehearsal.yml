@@ -1,4 +1,4 @@
-# PROOF COPY of memrynote/memry .github/workflows/publish-release.yml at 9e99b37edf06145e933907f8ffd5fbf2a11c3c6c, transformed by
+# PROOF COPY of memrynote/memry .github/workflows/publish-release.yml at 2fbd2a66899396a4b540b03b1f9ce22f57e904fa, transformed by
 # /tmp/s3-proof/transform.mjs (#3556 S3). Not a release workflow.
 name: Publish Desktop Release
 
@@ -62,7 +62,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: memrynote/memry
-          ref: 9e99b37edf06145e933907f8ffd5fbf2a11c3c6c
+          ref: 2fbd2a66899396a4b540b03b1f9ce22f57e904fa
           persist-credentials: false
 
       - name: Setup Node.js
@@ -191,8 +191,12 @@ jobs:
     name: Build macOS ${{ matrix.arch }}
     needs: setup-release
     runs-on: ${{ matrix.os }}
-    # The bundle build alone takes about 60 min on macos-15, then two notarizations.
-    timeout-minutes: 180
+    # Cold, the job spends most of its time in two single-threaded fat-LTO links: the CLI sidecar's
+    # (25-35 min) and the app's (70-85 min). It took 135 min on arm64 and 151 min on x64, and a slow
+    # macos-15-intel runner hit the old 180 min limit (#7573). build-sidecars.mjs now lets the app
+    # build reuse the CLI's crates and builds the worker beside the CLI. The limit keeps a margin
+    # for a slow runner on top of that.
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
@@ -218,7 +222,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: memrynote/memry
-          ref: 9e99b37edf06145e933907f8ffd5fbf2a11c3c6c
+          ref: 2fbd2a66899396a4b540b03b1f9ce22f57e904fa
           persist-credentials: false
 
       - uses: ./.github/actions/setup-pnpm
@@ -474,7 +478,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: memrynote/memry
-          ref: 9e99b37edf06145e933907f8ffd5fbf2a11c3c6c
+          ref: 2fbd2a66899396a4b540b03b1f9ce22f57e904fa
           persist-credentials: false
 
       - uses: ./.github/actions/setup-pnpm
@@ -589,7 +593,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: memrynote/memry
-          ref: 9e99b37edf06145e933907f8ffd5fbf2a11c3c6c
+          ref: 2fbd2a66899396a4b540b03b1f9ce22f57e904fa
           persist-credentials: false
 
       - uses: ./.github/actions/setup-pnpm
@@ -773,7 +777,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: memrynote/memry
-          ref: 9e99b37edf06145e933907f8ffd5fbf2a11c3c6c
+          ref: 2fbd2a66899396a4b540b03b1f9ce22f57e904fa
           persist-credentials: false
 
       - name: Setup Node.js
