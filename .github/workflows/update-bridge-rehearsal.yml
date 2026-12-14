@@ -15,79 +15,7 @@ env:
   RUST_TOOLCHAIN: '1.98.1'
   VERSION: '2099.101.35'
 jobs:
-  pack-proof:
-    runs-on: macos-15
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { target: win-x64, suffix: '', setup: MemryNote-Setup-win-x64.exe }
-          - { target: win-arm64, suffix: '-win-arm64', setup: MemryNote-win-arm64-Setup.exe }
-    env:
-      TARGET: ${{ matrix.target }}
-      SETUP: ${{ matrix.setup }}
-      BASE: MemryNote-2099.101.32${{ matrix.suffix }}-full.nupkg
-      FULL: MemryNote-2099.101.35${{ matrix.suffix }}-full.nupkg
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          repository: memrynote/memry
-          ref: 0baf743557719b6bc2c01b6f2d74419cc429b154
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version-file: .nvmrc
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 9.0.x
-      - uses: actions/download-artifact@v4
-        with:
-          name: memry-windows-payload-${{ matrix.target }}-${{ env.VERSION }}
-          path: payload
-          run-id: 49358056609
-          github-token: ${{ github.token }}
-      - name: Pack against rehearsal .32
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          brew install osslsigncode sevenzip
-          dotnet tool update -g vpk --version "$VPK_VERSION"
-          export PATH="$HOME/.dotnet/tools:$PATH"
-          mkdir out proof-assets
-          gh release download rehearsal-2099.101.32 --repo memrynote/memry-update-rehearsal -p "$BASE" -D out
-          unzip -q payload/*.zip -d pack
-          node scripts/release/webview2-bootstrapper.mjs pack
-          node scripts/release/vpk-pack.mjs "$TARGET" --version "$VERSION" --pack-dir pack --output-dir out --delta BestSpeed --icon apps/desktop-tauri/src-tauri/icons/icon.ico --release-notes scripts/rehearsal/release-notes.md
-          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Disposable rehearsal 7598' -addext extendedKeyUsage=codeSigning -keyout "$RUNNER_TEMP/key.pem" -out "$RUNNER_TEMP/cert.pem"
-          osslsigncode sign -certs "$RUNNER_TEMP/cert.pem" -key "$RUNNER_TEMP/key.pem" -h sha256 -in "out/$SETUP" -out "proof-assets/$SETUP"
-          osslsigncode verify -CAfile "$RUNNER_TEMP/cert.pem" -in "proof-assets/$SETUP"
-          cp "out/$FULL" proof-assets/
-          if [[ "$TARGET" = win-x64 ]]; then cp "proof-assets/$SETUP" "proof-assets/MemryNote-$VERSION-setup.exe"; fi
-          node --input-type=module <<'NODE'
-          import { readFileSync } from 'node:fs'
-          import { setupBundle } from './scripts/release/redeflate.mjs'
-          const exe = readFileSync('proof-assets/'+process.env.SETUP)
-          const {offset,length} = setupBundle(exe)
-          if (!exe.subarray(offset,offset+length).equals(readFileSync('proof-assets/'+process.env.FULL))) throw Error('package mismatch')
-          console.log(process.env.SETUP,exe.length,'bytes, embedded package verified')
-          NODE
-      - uses: actions/upload-artifact@v4
-        with:
-          name: packed-${{ matrix.target }}
-          path: proof-assets/
-          retention-days: 3
-      - name: Rebuild from the delta and compare app files
-        run: |
-          set -euo pipefail
-          "$HOME/.dotnet/tools/vpk" delta patch --base "out/$BASE" --patch out/*-delta.nupkg --output patched.nupkg
-          unzip -q patched.nupkg -d patched
-          unzip -q "out/$FULL" -d fresh
-          diff -qr fresh/lib patched/lib
   windows-proof:
-    needs: pack-proof
-    if: always() && needs.pack-proof.result != 'skipped'
     strategy:
       fail-fast: false
       matrix:
@@ -115,6 +43,8 @@ jobs:
         with:
           name: packed-${{ matrix.target }}
           path: proof-assets
+          run-id: 49371875930
+          github-token: ${{ github.token }}
       - name: Install and exercise release CLI with GUI running
         shell: pwsh
         env:
@@ -155,17 +85,33 @@ jobs:
             if ($gui.HasExited) { throw 'GUI not running' }
             $env:CLI_COPY = "$env:RUNNER_TEMP\Ö %TEMP% ! space"
             Copy-Item "$root\current" $env:CLI_COPY -Recurse
-            'pub const SHIM_MARKER: &str = "Memry terminal command shim";
-            mod windows { include!("crates/memrynote-cli/src/shim/windows.rs"); }
-            fn main() { std::fs::write("memrynote.cmd",windows::render(&(std::env::var("CLI_COPY").unwrap()+r"\Memrynote.exe"))).unwrap(); }' | Set-Content -Encoding utf8 proof.rs
+            Copy-Item crates\memrynote-cli\src\shim.rs .\shim.rs
+            Copy-Item crates\memrynote-cli\src\shim .\shim -Recurse
+            'mod shim;
+            fn main() {
+              let dir = std::env::current_dir().unwrap().join("bin");
+              let app = std::path::PathBuf::from(std::env::var_os("CLI_COPY").unwrap()).join("Memrynote.exe");
+              let opts = shim::ShimOptions { launcher: shim::Launcher(app), platform: shim::Platform::Win32,
+                path_env: dir.display().to_string(), bin_dirs: vec![dir.clone()] };
+              std::fs::create_dir_all(&dir).unwrap();
+              let old = format!("@echo off\r\n@rem Memry terminal command shim\r\n\"{}\" %*\r\n", opts.launcher.target().with_file_name("memrynote-cli.exe").display());
+              std::fs::write(dir.join("memrynote.cmd"),old).unwrap();
+              assert!(!shim::status(&opts).unwrap().installed);
+              assert!(shim::refresh(&opts).is_empty());
+              assert!(shim::status(&opts).unwrap().installed);
+              println!("refresh restored installed status from direct sidecar template");
+            }' | Set-Content -Encoding utf8 proof.rs
             rustc --edition 2024 proof.rs
             if ($LASTEXITCODE) { throw 'shim build failed' }
             .\proof.exe
-            $env:PATH="$PWD;$env:PATH"
+            if ($LASTEXITCODE) { throw 'refresh failed' }
+            $env:PATH="$PWD\bin;$env:PATH"
             cmd /d /c 'memrynote --version >out.txt 2>err.txt'
             if ($LASTEXITCODE -or (Get-Content out.txt -Raw).Trim() -ne "memrynote $env:VERSION" -or (Get-Item err.txt).Length) { throw 'version/stdout mismatch' }
             cmd /d /c 'memrynote vault use "Missing Vault" >out.txt 2>err.txt'
             if ($LASTEXITCODE -ne 1 -or (Get-Item out.txt).Length -or (Get-Content err.txt -Raw).Trim() -ne 'Unknown vault: Missing Vault') { throw 'argument/stderr/status mismatch' }
+            cmd /d /c 'memrynote --version >out.txt 2>err.txt'
+            if ($LASTEXITCODE -or (Get-Content out.txt -Raw).Trim() -ne "memrynote $env:VERSION" -or (Get-Item err.txt).Length) { throw 'version after failure' }
             if ($gui.HasExited) { throw 'GUI exited' }
             Write-Host "PASS $env:MODE $(VersionOfApp) GUI alive, redirected stdout/stderr, spaced argument and exit 1"
           } finally { if (!$gui.HasExited) { $gui.Kill() } }
