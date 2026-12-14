@@ -2,6 +2,7 @@ name: Rehearsal only 7598
 on: workflow_dispatch
 permissions:
   contents: read
+  actions: read
 env:
   CI: true
   HUSKY: 0
@@ -14,602 +15,7 @@ env:
   RUST_TOOLCHAIN: '1.98.1'
   VERSION: '2099.101.35'
 jobs:
-  setup-release:
-    runs-on: ubuntu-latest
-    outputs:
-      app_version: '2099.101.35'
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          repository: memrynote/memry
-          ref: 0baf743557719b6bc2c01b6f2d74419cc429b154
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version-file: .nvmrc
-      - run: |
-          mkdir inputs
-          node scripts/release/version-config.mjs "$VERSION" inputs/version.conf.json
-          cp scripts/rehearsal/release-notes.md inputs/release-notes.md
-          echo '{"previousTag":"","delta":{"osx-x64":"None","osx-arm64":"None","linux-x64":"None"}}' > inputs/delta.json
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-inputs-${{ env.VERSION }}
-          path: inputs
-          retention-days: 3
-  build-macos:
-    name: Build macOS ${{ matrix.arch }}
-    needs: setup-release
-    runs-on: ${{ matrix.os }}
-    # Cold, the job spends most of its time in the app's single-threaded fat-LTO link (70-85 min).
-    # With a CLI sidecar's link (25-35 min) as well it took 135 min on arm64 and 151 min on x64, and
-    # a slow macos-15-intel runner hit the old 180 min limit (#7573). The CLI now ships inside the
-    # app binary (#7590). The limit keeps a margin for a slow runner on top of that.
-    timeout-minutes: 240
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: osx-arm64
-            os: macos-15
-            triple: aarch64-apple-darwin
-            arch: arm64
-            lipo: arm64
-          - target: osx-x64
-            os: macos-15-intel
-            triple: x86_64-apple-darwin
-            arch: x64
-            lipo: x86_64
-    env:
-      VERSION: ${{ needs.setup-release.outputs.app_version }}
-      # Squirrel.Mac installs an update only when it satisfies the running app's designated
-      # requirement; every Electron install runs a build signed like this release's.
-      ELECTRON_DR_TAG: v2026-10-15
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          repository: memrynote/memry
-          ref: 0baf743557719b6bc2c01b6f2d74419cc429b154
-          persist-credentials: false
-
-      - uses: ./.github/actions/setup-pnpm
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version-file: .nvmrc
-
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          targets: ${{ matrix.triple }}
-
-      - name: Install dependencies
-        run: |
-          for attempt in 1 2 3; do
-            pnpm install --frozen-lockfile --ignore-scripts && exit 0
-            echo "::warning::pnpm install failed (attempt $attempt/3)"
-            sleep 20
-          done
-          exit 1
-
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 9.0.x
-
-      - name: Install vpk
-        run: |
-          dotnet tool update -g vpk --version "$VPK_VERSION"
-          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
-          "$HOME/.dotnet/tools/vpk" -h | head -3 | grep -F "Velopack CLI $VPK_VERSION"
-
-      # The memry-ml-worker sidecar links ONNX Runtime and Tesseract statically.
-      - uses: ./.github/actions/ort-static
-        with:
-          token: ${{ github.token }}
-          repository: memrynote/memry
-
-      - uses: ./.github/actions/tesseract-sources
-        with:
-          save: ${{ github.ref == 'refs/heads/feat/tauri-v2' }}
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-inputs-${{ env.VERSION }}
-          path: ${{ runner.temp }}/release-inputs
-
-      - name: Build the sidecars and fetch pdfium
-        run: node apps/desktop-tauri/scripts/build-sidecars.mjs --target ${{ matrix.triple }}
-
-      - name: Build bundle (unsigned)
-        env:
-          SYNC_SERVER_URL: 'https://sync.memrynote.com'
-          GOOGLE_CALENDAR_CLIENT_ID: 's3-proof-client-id'
-          GOOGLE_CALENDAR_CLIENT_SECRET: 's3-proof-client-secret'
-          ONENOTE_CLIENT_ID: 's3-proof-onenote'
-          UNSPLASH_ACCESS_KEY: 's3-proof-unsplash'
-        # tauri.release.conf.json's externalBin replaces the macOS one, so the macOS release config
-        # lists the EventKit helper again (build.rs builds it; payload-manifest.json requires it).
-        run: |
-          pnpm --filter @memry/desktop-tauri exec tauri build --target ${{ matrix.triple }} --bundles app \
-            --config src-tauri/tauri.release.conf.json --config src-tauri/tauri.release.macos.conf.json \
-            --config "$RUNNER_TEMP/release-inputs/version.conf.json"
-
-      - name: Import signing identity
-        env:
-          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
-          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          set -euo pipefail
-          for name in MACOS_CERTIFICATE_P12 MACOS_CERTIFICATE_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
-            [ -n "${!name:-}" ] || { echo "::error::Missing required release secret: $name"; exit 1; }
-          done
-          keychain="$RUNNER_TEMP/release.keychain-db"
-          export KC_UNLOCK; KC_UNLOCK="$(uuidgen)"
-          security create-keychain -p "$KC_UNLOCK" "$keychain"
-          security set-keychain-settings -lut 21600 "$keychain"
-          security unlock-keychain -p "$KC_UNLOCK" "$keychain"
-          printf '%s' "$MACOS_CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
-          rm "$RUNNER_TEMP/cert.p12"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_UNLOCK" "$keychain"
-          security list-keychains -d user -s "$keychain" login.keychain-db
-          identity="$(security find-identity -v -p codesigning "$keychain" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -1)"
-          test -n "$identity"
-          xcrun notarytool store-credentials memry-notary --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --keychain "$keychain"
-          { echo "KEYCHAIN=$keychain"; echo "IDENTITY=$identity"; } >> "$GITHUB_ENV"
-
-      - name: Sign nested code and the bundle
-        run: |
-          set -euo pipefail
-          app="$(ls -d crates/target/${{ matrix.triple }}/release/bundle/macos/*.app)"
-          scripts/release/sign-macos-bundle.sh "$app" "$IDENTITY" apps/desktop-tauri/src-tauri/entitlements.mac.plist "$KEYCHAIN"
-          mkdir -p pack && rm -rf pack/MemryNote.app && cp -R "$app" pack/MemryNote.app
-
-      - name: Check the payload
-        run: node scripts/release/assert-payload.mjs pack/MemryNote.app macos
-
-      - name: The payload carries the production config and the release version
-        env:
-          SYNC_SERVER_URL: 'https://sync.memrynote.com'
-        run: |
-          set -euo pipefail
-          node scripts/release/assert-production-config.mjs post pack/MemryNote.app
-          plist=pack/MemryNote.app/Contents/Info.plist
-          # Info.plist and the binary read the same config.version; x64 codegen drops the binary's literal, so no byte grep.
-          [ "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "$VERSION" ] || { echo "::error::Info.plist does not carry $VERSION"; exit 1; }
-
-      - name: The worker and pdfium are signed with the hardened runtime, the app's Team ID and no entitlements
-        run: |
-          set -euo pipefail
-          contents=pack/MemryNote.app/Contents
-          team="$(codesign -dv "$contents/MacOS/MemryNote" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
-          [[ "$team" =~ ^[A-Z0-9]{10}$ ]] || { echo "::error::the main binary has no Team ID"; exit 1; }
-          # The control: the main binary keeps the app's entitlements, so the check below can see keys.
-          codesign -d --entitlements - --xml "$contents/MacOS/MemryNote" | grep -q '<key>' || { echo "::error::the main binary has no entitlements"; exit 1; }
-          for file in "$contents/MacOS/memry-ml-worker" "$contents/Resources/pdfium/libpdfium.dylib"; do
-            codesign -dv --verbose=2 "$file" 2>&1 | tee "$RUNNER_TEMP/codesign.txt"
-            grep -qxF "TeamIdentifier=$team" "$RUNNER_TEMP/codesign.txt" || { echo "::error::$file is not signed by the app's team"; exit 1; }
-            grep -qE '^CodeDirectory .*flags=.*runtime' "$RUNNER_TEMP/codesign.txt" || { echo "::error::$file lacks the hardened runtime"; exit 1; }
-            entitlements="$(codesign -d --entitlements - --xml "$file")"
-            if [[ "$entitlements" == *'<key>'* ]]; then echo "::error::$file has entitlements: $entitlements"; exit 1; fi
-          done
-
-      - name: The EventKit helper is signed with the hardened runtime, the app's Team ID and the calendars entitlement only
-        run: node scripts/release/assert-eventkit-signature.mjs pack/MemryNote.app
-
-      - name: The bundled worker opens a PDF with the bundled pdfium
-        run: node scripts/release/smoke-worker.mjs pack/MemryNote.app macos crates/memry-ml-worker/tests/fixtures/two-pages.pdf
-
-      - name: Delta plan
-        id: delta
-        run: |
-          set -euo pipefail
-          plan="$RUNNER_TEMP/release-inputs/delta.json"
-          echo "mode=$(jq -r '.delta["${{ matrix.target }}"]' "$plan")" >> "$GITHUB_OUTPUT"
-          echo "previous=$(jq -r '.previousTag' "$plan")" >> "$GITHUB_OUTPUT"
-
-      - name: Fetch previous full package
-        if: steps.delta.outputs.mode != 'None'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PREVIOUS_TAG: ${{ steps.delta.outputs.previous }}
-        run: gh release download "$PREVIOUS_TAG" -p '*${{ matrix.target }}-full.nupkg' -D out
-
-      - name: Pack, sign, notarize
-        env:
-          DELTA: ${{ steps.delta.outputs.mode }}
-        run: |
-          mkdir -p out
-          # vpk only accepts a .entitlements extension.
-          cp apps/desktop-tauri/src-tauri/entitlements.mac.plist "$RUNNER_TEMP/MemryNote.entitlements"
-          # Notarization is Accepted before `stapler staple` runs. Staple fetches the ticket from
-          # api.apple-cloudkit.com, and a dropped connection there (Error 68, NSURLErrorDomain
-          # -1005) fails the whole pack although the build is fine. vpk does not retry, so pack
-          # again: notarizing the same bytes is idempotent.
-          for attempt in 1 2 3; do
-            if node scripts/release/vpk-pack.mjs ${{ matrix.target }} --version "$VERSION" \
-              --pack-dir pack/MemryNote.app --output-dir out --delta "$DELTA" \
-              --release-notes "$RUNNER_TEMP/release-inputs/release-notes.md" \
-              --identity "$IDENTITY" --entitlements "$RUNNER_TEMP/MemryNote.entitlements" \
-              --notary-profile memry-notary --keychain "$KEYCHAIN"; then
-              exit 0
-            fi
-            echo "::warning::vpk pack attempt $attempt failed"
-            sleep 20
-          done
-          exit 1
-
-      - name: Check the packed bundle
-        run: |
-          set -euo pipefail
-          rm -rf inspect && mkdir inspect
-          ditto -x -k out/MemryNote-${{ matrix.target }}-Portable.zip inspect
-          app=inspect/MemryNote.app
-          codesign -d --entitlements - "$app"
-          for sidecar in memry-ml-worker; do
-            entitlements="$(codesign -d --entitlements - --xml "$app/Contents/MacOS/$sidecar")"
-            if [[ "$entitlements" == *'<key>'* ]]; then echo "::error::the packed $sidecar has entitlements"; exit 1; fi
-          done
-          node scripts/release/assert-eventkit-signature.mjs "$app"
-          plutil -p "$app/Contents/Info.plist"
-          [ "$(lipo -archs "$app/Contents/MacOS/MemryNote")" = "${{ matrix.lipo }}" ] || { echo "::error::the main binary is not ${{ matrix.lipo }}"; exit 1; }
-          spctl -a -vv "$app" 2>&1 | tee "$RUNNER_TEMP/spctl.txt"
-          grep -F 'Notarized Developer ID' "$RUNNER_TEMP/spctl.txt"
-          xcrun stapler validate "$app"
-
-      - name: Designated requirement of the Electron release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          rm -rf "$RUNNER_TEMP/electron" && mkdir -p "$RUNNER_TEMP/electron"
-          gh release download "$ELECTRON_DR_TAG" --repo memrynote/memry -p "MemryNote-*-${{ matrix.arch }}.zip" -D "$RUNNER_TEMP/electron"
-          ditto -x -k "$RUNNER_TEMP"/electron/MemryNote-*-${{ matrix.arch }}.zip "$RUNNER_TEMP/electron"
-          scripts/release/check-mac-designated-requirement.sh "$RUNNER_TEMP/electron/MemryNote.app" inspect/MemryNote.app
-
-      - name: Build, notarize and staple the dmg
-        run: |
-          set -euo pipefail
-          mkdir -p dmg
-          cd dmg
-          ../scripts/release/make-dmg.sh ../inspect/MemryNote.app ${{ matrix.arch }} "$VERSION" "$IDENTITY" "$KEYCHAIN"
-
-      - name: Stage macOS assets
-        id: assets
-        run: |
-          set -euo pipefail
-          asset_dir="$RUNNER_TEMP/release-assets"
-          rm -rf "$asset_dir" && mkdir -p "$asset_dir"
-          # This release's packages and indexes only: out/ also holds the previous full package a
-          # delta was built from, vpk's assets.<channel>.json and its log.
-          cp out/MemryNote-"$VERSION"-*.nupkg out/releases.${{ matrix.target }}.json out/RELEASES-${{ matrix.target }} "$asset_dir"/
-          # electron-updater and Squirrel.Mac read the zip under Electron's name.
-          cp out/MemryNote-${{ matrix.target }}-Portable.zip "$asset_dir/MemryNote-$VERSION-${{ matrix.arch }}.zip"
-          cp "dmg/MemryNote-$VERSION-${{ matrix.arch }}.dmg" "$asset_dir"/
-          ls -la "$asset_dir"
-          echo "asset_dir=$asset_dir" >> "$GITHUB_OUTPUT"
-
-      - name: Upload macOS workflow artifact
-        uses: actions/upload-artifact@v4
-        with:
-          retention-days: 7
-          name: memry-release-${{ matrix.target }}-${{ env.VERSION }}
-          path: ${{ steps.assets.outputs.asset_dir }}/*
-          if-no-files-found: error
-
-  build-windows:
-    name: Build Windows payload ${{ matrix.target }}
-    needs: setup-release
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { target: win-x64, os: windows-2022, triple: x86_64-pc-windows-msvc }
-          - { target: win-arm64, os: windows-11-arm, triple: aarch64-pc-windows-msvc }
-    defaults:
-      run:
-        # bash runs with -eo pipefail, so a failed command stops the step (pwsh does not stop on a
-        # native command's exit code).
-        shell: bash
-    env:
-      VERSION: ${{ needs.setup-release.outputs.app_version }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          repository: memrynote/memry
-          ref: 0baf743557719b6bc2c01b6f2d74419cc429b154
-          persist-credentials: false
-
-      - uses: ./.github/actions/setup-pnpm
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version-file: .nvmrc
-
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          targets: ${{ matrix.triple }}
-
-      - name: Install dependencies
-        run: |
-          for attempt in 1 2 3; do
-            pnpm install --frozen-lockfile --ignore-scripts && exit 0
-            echo "::warning::pnpm install failed (attempt $attempt/3)"
-            sleep 20
-          done
-          exit 1
-
-      # btls-sys assembles BoringSSL with NASM on Windows x64 (same pin as rust-ci.yml).
-      - name: Install NASM
-        if: runner.os == 'Windows' && runner.arch == 'X64'
-        uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1.5.2
-
-      - uses: ./.github/actions/ort-static
-        with:
-          token: ${{ github.token }}
-          repository: memrynote/memry
-
-      - uses: ./.github/actions/tesseract-sources
-        with:
-          save: ${{ github.ref == 'refs/heads/feat/tauri-v2' }}
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-inputs-${{ env.VERSION }}
-          path: ${{ runner.temp }}/release-inputs
-
-      - name: Build the sidecars and fetch pdfium
-        run: node apps/desktop-tauri/scripts/build-sidecars.mjs --target ${{ matrix.triple }}
-
-      - name: Build
-        env:
-          SYNC_SERVER_URL: 'https://sync.memrynote.com'
-          GOOGLE_CALENDAR_CLIENT_ID: 's3-proof-client-id'
-          GOOGLE_CALENDAR_CLIENT_SECRET: 's3-proof-client-secret'
-          ONENOTE_CLIENT_ID: 's3-proof-onenote'
-          UNSPLASH_ACCESS_KEY: 's3-proof-unsplash'
-        run: |
-          pnpm --filter @memry/desktop-tauri exec tauri build --no-bundle --target ${{ matrix.triple }} \
-            --config src-tauri/tauri.release.conf.json --config "$RUNNER_TEMP/release-inputs/version.conf.json"
-
-      - name: Stage pack dir
-        run: node scripts/release/stage-payload.mjs win ${{ matrix.triple }} pack
-
-      - name: Check the exe needs no VC++ redistributable
-        run: |
-          node scripts/release/pe-imports.mjs pack/Memrynote.exe
-          node scripts/release/pe-imports.mjs pack/memry-ml-worker.exe
-          node scripts/release/pe-imports.mjs pack/pdfium/pdfium.dll
-
-      - name: Check the payload
-        run: node scripts/release/assert-payload.mjs pack windows
-
-      - name: The payload carries the production config
-        env:
-          SYNC_SERVER_URL: 'https://sync.memrynote.com'
-        run: node scripts/release/assert-production-config.mjs post pack
-
-      - name: Memrynote.exe carries the release version
-        shell: pwsh
-        run: |
-          # tauri-build writes config.version verbatim as the ProductVersion string (no 4-part padding).
-          $product = (Get-Item pack/Memrynote.exe).VersionInfo.ProductVersion
-          if ($product -cne $env:VERSION) { Write-Output "::error::Memrynote.exe ProductVersion is '$product', not $env:VERSION"; exit 1 }
-
-      - name: The bundled worker opens a PDF with the bundled pdfium
-        run: node scripts/release/smoke-worker.mjs pack windows crates/memry-ml-worker/tests/fixtures/two-pages.pdf
-
-      - name: Zip pack dir
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          Compress-Archive -Path pack/* -DestinationPath "MemryNote-$env:VERSION-${{ matrix.target }}-payload.zip"
-
-      # Not a release asset: `pnpm release` packs and signs it on the Mac. Not named
-      # memry-release-*, so stage-release does not sweep it into the asset set.
-      - name: Upload Windows payload
-        uses: actions/upload-artifact@v4
-        with:
-          retention-days: 7
-          name: memry-windows-payload-${{ matrix.target }}-${{ env.VERSION }}
-          path: MemryNote-${{ env.VERSION }}-${{ matrix.target }}-payload.zip
-          if-no-files-found: error
-
-  build-linux:
-    name: Build Linux x64
-    needs: setup-release
-    # The binaries must run on the oldest supported distribution (glibc 2.35).
-    runs-on: ubuntu-22.04
-    timeout-minutes: 120
-    env:
-      VERSION: ${{ needs.setup-release.outputs.app_version }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          repository: memrynote/memry
-          ref: 0baf743557719b6bc2c01b6f2d74419cc429b154
-          persist-credentials: false
-
-      - uses: ./.github/actions/setup-pnpm
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version-file: .nvmrc
-
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-
-      - name: Install system libraries
-        run: |
-          # GitHub runners ship Microsoft/Azure apt repos that intermittently 403
-          # ("no longer signed") and break apt-get update. We don't need them.
-          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure-cli* 2>/dev/null || true
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev squashfs-tools libfuse2 binutils
-
-      - name: Install dependencies
-        run: |
-          for attempt in 1 2 3; do
-            pnpm install --frozen-lockfile --ignore-scripts && exit 0
-            echo "::warning::pnpm install failed (attempt $attempt/3)"
-            sleep 20
-          done
-          exit 1
-
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 9.0.x
-
-      - name: Install vpk
-        run: |
-          dotnet tool update -g vpk --version "$VPK_VERSION"
-          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
-          "$HOME/.dotnet/tools/vpk" -h | head -3 | grep -F "Velopack CLI $VPK_VERSION"
-
-      - uses: ./.github/actions/ort-static
-        with:
-          token: ${{ github.token }}
-          repository: memrynote/memry
-
-      - uses: ./.github/actions/tesseract-sources
-        with:
-          save: ${{ github.ref == 'refs/heads/feat/tauri-v2' }}
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-inputs-${{ env.VERSION }}
-          path: ${{ runner.temp }}/release-inputs
-
-      - name: Build the sidecars and fetch pdfium
-        run: node apps/desktop-tauri/scripts/build-sidecars.mjs --target x86_64-unknown-linux-gnu
-
-      - name: Build AppImage and deb
-        env:
-          SYNC_SERVER_URL: 'https://sync.memrynote.com'
-          GOOGLE_CALENDAR_CLIENT_ID: 's3-proof-client-id'
-          GOOGLE_CALENDAR_CLIENT_SECRET: 's3-proof-client-secret'
-          ONENOTE_CLIENT_ID: 's3-proof-onenote'
-          UNSPLASH_ACCESS_KEY: 's3-proof-unsplash'
-        run: |
-          pnpm --filter @memry/desktop-tauri exec tauri build --bundles appimage,deb \
-            --config src-tauri/tauri.release.conf.json --config "$RUNNER_TEMP/release-inputs/version.conf.json"
-
-      - name: Extract AppDir
-        run: |
-          set -euo pipefail
-          appimage="$(ls crates/target/release/bundle/appimage/*.AppImage)"
-          chmod +x "$appimage"
-          rm -rf squashfs-root MemryNote.AppDir
-          "$appimage" --appimage-extract >/dev/null
-          mv squashfs-root MemryNote.AppDir
-          find MemryNote.AppDir -name '*.desktop' -exec grep -H '^Categories=' {} +
-
-      - name: Repack the deb as Electron's package
-        id: deb
-        run: |
-          set -euo pipefail
-          asset_dir="$RUNNER_TEMP/release-assets"
-          rm -rf "$asset_dir" && mkdir -p "$asset_dir"
-          deb="$asset_dir/MemryNote-$VERSION-amd64.deb"
-          scripts/release/repack-deb.sh "$(ls crates/target/release/bundle/deb/*.deb)" "$deb"
-          [ "$(dpkg-deb -f "$deb" Version)" = "$VERSION" ] || { echo "::error::the deb is not version $VERSION"; exit 1; }
-          rm -rf deb-root && dpkg-deb -x "$deb" deb-root
-          echo "asset_dir=$asset_dir" >> "$GITHUB_OUTPUT"
-          echo "deb=$deb" >> "$GITHUB_OUTPUT"
-
-      - name: Check the payloads
-        env:
-          SYNC_SERVER_URL: 'https://sync.memrynote.com'
-        run: |
-          set -euo pipefail
-          for root in MemryNote.AppDir deb-root; do
-            echo "::group::$root"
-            node scripts/release/assert-payload.mjs "$root" linux
-            node scripts/release/assert-production-config.mjs post "$root"
-            scripts/release/check-glibc.sh "$root"
-            # The deb Version check pins config.version; both roots come from one tauri build (linuxdeploy rewrites the AppImage binary's RPATH, so no cmp).
-            echo "::endgroup::"
-          done
-
-      - name: The bundled worker opens a PDF with the bundled pdfium
-        run: node scripts/release/smoke-worker.mjs MemryNote.AppDir linux crates/memry-ml-worker/tests/fixtures/two-pages.pdf
-
-      - name: Install the deb on a clean Ubuntu 22.04
-        env:
-          DEB: ${{ steps.deb.outputs.deb }}
-        run: |
-          set -euo pipefail
-          docker run --rm -v "$(dirname "$DEB"):/assets:ro" -e DEB_NAME="$(basename "$DEB")" ubuntu:22.04 sh -euc '
-            apt-get update -qq
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "/assets/$DEB_NAME" >/dev/null
-            dpkg -s memrynote | grep -E "^(Status|Version):"
-            test -x /usr/bin/memrynote
-            test -x /usr/bin/memry-ml-worker
-            test ! -e /usr/bin/export-bindings
-            if ldd /usr/bin/memrynote /usr/bin/memry-ml-worker | grep -F "not found"; then exit 1; fi
-          '
-
-      - name: Delta plan
-        id: delta
-        run: |
-          set -euo pipefail
-          plan="$RUNNER_TEMP/release-inputs/delta.json"
-          echo "mode=$(jq -r '.delta["linux-x64"]' "$plan")" >> "$GITHUB_OUTPUT"
-          echo "previous=$(jq -r '.previousTag' "$plan")" >> "$GITHUB_OUTPUT"
-
-      - name: Fetch previous full package
-        if: steps.delta.outputs.mode != 'None'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PREVIOUS_TAG: ${{ steps.delta.outputs.previous }}
-        run: gh release download "$PREVIOUS_TAG" -p '*linux-full.nupkg' -D out
-
-      - name: Pack
-        env:
-          DELTA: ${{ steps.delta.outputs.mode }}
-        run: |
-          mkdir -p out
-          node scripts/release/vpk-pack.mjs linux-x64 --version "$VERSION" \
-            --pack-dir MemryNote.AppDir --output-dir out --delta "$DELTA" \
-            --release-notes "$RUNNER_TEMP/release-inputs/release-notes.md"
-
-      - name: Stage Linux assets
-        env:
-          ASSET_DIR: ${{ steps.deb.outputs.asset_dir }}
-        run: |
-          set -euo pipefail
-          # This release's packages and indexes only (see Stage macOS assets).
-          cp out/MemryNote-"$VERSION"-*.nupkg out/releases.linux.json out/RELEASES-linux "$ASSET_DIR"/
-          # Only the versioned AppImage is a release asset.
-          cp out/MemryNote.AppImage "$ASSET_DIR/MemryNote-$VERSION-x86_64.AppImage"
-          ls -la "$ASSET_DIR"
-
-      - name: Upload Linux workflow artifact
-        uses: actions/upload-artifact@v4
-        with:
-          retention-days: 7
-          name: memry-release-linux-x64-${{ env.VERSION }}
-          path: ${{ steps.deb.outputs.asset_dir }}/*
-          if-no-files-found: error
-
   pack-proof:
-    needs: build-windows
     runs-on: macos-15
     timeout-minutes: 45
     strategy:
@@ -639,6 +45,8 @@ jobs:
         with:
           name: memry-windows-payload-${{ matrix.target }}-${{ env.VERSION }}
           path: payload
+          run-id: 49358056609
+          github-token: ${{ github.token }}
       - name: Pack against rehearsal .32
         env:
           GH_TOKEN: ${{ github.token }}
@@ -647,28 +55,28 @@ jobs:
           brew install osslsigncode sevenzip
           dotnet tool update -g vpk --version "$VPK_VERSION"
           export PATH="$HOME/.dotnet/tools:$PATH"
-          mkdir out assets
+          mkdir out proof-assets
           gh release download rehearsal-2099.101.32 --repo memrynote/memry-update-rehearsal -p "$BASE" -D out
           unzip -q payload/*.zip -d pack
           node scripts/release/webview2-bootstrapper.mjs pack
           node scripts/release/vpk-pack.mjs "$TARGET" --version "$VERSION" --pack-dir pack --output-dir out --delta BestSpeed --icon apps/desktop-tauri/src-tauri/icons/icon.ico --release-notes scripts/rehearsal/release-notes.md
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Disposable rehearsal 7598' -addext extendedKeyUsage=codeSigning -keyout "$RUNNER_TEMP/key.pem" -out "$RUNNER_TEMP/cert.pem"
-          osslsigncode sign -certs "$RUNNER_TEMP/cert.pem" -key "$RUNNER_TEMP/key.pem" -h sha256 -in "out/$SETUP" -out "assets/$SETUP"
-          osslsigncode verify -CAfile "$RUNNER_TEMP/cert.pem" -in "assets/$SETUP"
-          cp "out/$FULL" assets/
-          if [[ "$TARGET" = win-x64 ]]; then cp "assets/$SETUP" "assets/MemryNote-$VERSION-setup.exe"; fi
+          osslsigncode sign -certs "$RUNNER_TEMP/cert.pem" -key "$RUNNER_TEMP/key.pem" -h sha256 -in "out/$SETUP" -out "proof-assets/$SETUP"
+          osslsigncode verify -CAfile "$RUNNER_TEMP/cert.pem" -in "proof-assets/$SETUP"
+          cp "out/$FULL" proof-assets/
+          if [[ "$TARGET" = win-x64 ]]; then cp "proof-assets/$SETUP" "proof-assets/MemryNote-$VERSION-setup.exe"; fi
           node --input-type=module <<'NODE'
           import { readFileSync } from 'node:fs'
           import { setupBundle } from './scripts/release/redeflate.mjs'
-          const exe = readFileSync('assets/'+process.env.SETUP)
+          const exe = readFileSync('proof-assets/'+process.env.SETUP)
           const {offset,length} = setupBundle(exe)
-          if (!exe.subarray(offset,offset+length).equals(readFileSync('assets/'+process.env.FULL))) throw Error('package mismatch')
+          if (!exe.subarray(offset,offset+length).equals(readFileSync('proof-assets/'+process.env.FULL))) throw Error('package mismatch')
           console.log(process.env.SETUP,exe.length,'bytes, embedded package verified')
           NODE
       - uses: actions/upload-artifact@v4
         with:
           name: packed-${{ matrix.target }}
-          path: assets/
+          path: proof-assets/
           retention-days: 3
       - name: Rebuild from the delta and compare app files
         run: |
@@ -677,30 +85,6 @@ jobs:
           unzip -q patched.nupkg -d patched
           unzip -q "out/$FULL" -d fresh
           diff -qr fresh/lib patched/lib
-  sizes:
-    needs: [build-linux, build-macos, pack-proof]
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          repository: memrynote/memry
-          ref: 0baf743557719b6bc2c01b6f2d74419cc429b154
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version-file: .nvmrc
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: 'memry-release-*'
-          path: assets
-          merge-multiple: true
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: 'packed-*'
-          path: assets
-          merge-multiple: true
-      - run: node scripts/perf/check-installer-size.mjs assets --set release --version "$VERSION"
   windows-proof:
     needs: pack-proof
     if: always() && needs.pack-proof.result != 'skipped'
@@ -730,7 +114,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: packed-${{ matrix.target }}
-          path: assets
+          path: proof-assets
       - name: Install and exercise release CLI with GUI running
         shell: pwsh
         env:
@@ -746,7 +130,7 @@ jobs:
           $env:MEMRY_VAULT_PARENT="$env:RUNNER_TEMP\vaults7598"
           $root = Join-Path $env:LOCALAPPDATA 'MemryNote'
           if (Test-Path $root) { throw 'Expected a fresh runner' }
-          $installer = "$PWD\assets\$env:SETUP"
+          $installer = "$PWD\proof-assets\$env:SETUP"
           if ($env:MODE -eq 'update') {
             gh release download rehearsal-2099.101.32 --repo memrynote/memry-update-rehearsal -p $env:SETUP -D old
             if ($LASTEXITCODE) { throw 'base download failed' }
@@ -760,7 +144,7 @@ jobs:
           Get-Process Memrynote -ErrorAction SilentlyContinue | Where-Object Path -eq $exe | Stop-Process -Force
           if ($env:MODE -eq 'update') {
             if ((VersionOfApp) -ne '2099.101.32') { throw 'base version' }
-            $pkg = (Get-Item assets\*-full.nupkg).FullName
+            $pkg = (Get-Item proof-assets\*-full.nupkg).FullName
             $p = Start-Process "$root\Update.exe" -ArgumentList 'apply','--norestart','--package',$pkg -PassThru -Wait
             if ($p.ExitCode) { throw "apply failed $($p.ExitCode)" }
           }
